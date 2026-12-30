@@ -180,6 +180,21 @@ if [[ "$app_store" == 1 ]]; then
     printf 'Built the unsigned App Store app %s\n' "$app_dir"
     exit 0
 fi
+if [[ "${IOS_UNSIGNED:-0}" == 1 ]]; then
+    # For sideloading: AltStore, SideStore and Sideloadly sign the app again with the owner's own Apple ID, so
+    # this needs no team, provisioning profile or entitlements. Signed ad hoc only, so every file is valid Mach-O.
+    codesign --force --sign - "$app_dir"/Frameworks/*.dylib
+    codesign --force --sign - "$app_dir"
+    ipa_root="$project_dir/.build/ios/ipa"
+    ipa_path="$project_dir/.build/ios/chiaki-ng-unsigned.ipa"
+    rm -rf "$ipa_root" "$ipa_path"
+    mkdir -p "$ipa_root/Payload"
+    ditto "$app_dir" "$ipa_root/Payload/chiaki-ng.app"
+    ditto -c -k --keepParent "$ipa_root/Payload" "$ipa_path"
+    rm -rf "$ipa_root"
+    printf 'Built %s\n' "$ipa_path"
+    exit 0
+fi
 identity="${IOS_SIGN_IDENTITY:-Apple Development}"
 team="${IOS_TEAM:-}"
 if [[ -z "$team" ]]; then

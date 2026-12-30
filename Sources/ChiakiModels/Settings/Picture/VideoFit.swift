@@ -46,7 +46,7 @@ public struct VideoFit: Codable, Equatable, Sendable {
         }
         let videoWidth: Double
         switch mode {
-        case .stretch:
+        case .stretch, .spatialFill:
             return VideoFrame(originX: 0, originY: 0, width: width, height: height)
         case .fit:
             videoWidth = min(width, height * aspect)
@@ -103,6 +103,11 @@ public enum VideoFitMode: String, Codable, CaseIterable, Sendable {
     /// The picture is stretched to the window's shape.
     case stretch
 
+    /// The whole picture is shown as in ``fit``, and the bars where the shapes differ are filled with a
+    /// soft, dimmed continuation of the picture's edges. The video surface spans the whole window and
+    /// draws the picture and the fill itself.
+    case spatialFill
+
     /// The label shown for the mode.
     public var title: LocalizedStringResource {
         switch self {
@@ -112,6 +117,8 @@ public enum VideoFitMode: String, Codable, CaseIterable, Sendable {
             return .settingsPictureVideoFitZoom
         case .stretch:
             return .settingsPictureVideoFitStretch
+        case .spatialFill:
+            return .settingsPictureVideoFitSpatialFill
         }
     }
 }

@@ -168,13 +168,7 @@ private struct EmbeddedVideoSurface: VideoControllerRepresentable {
             /// Sizes the video surface to the frame the picture fit computes for the current bounds.
             override func layout() {
                 super.layout()
-                let frame = videoFit.frame(width: bounds.width, height: bounds.height)
-                subviews.first?.frame = CGRect(
-                    x: frame.originX,
-                    y: frame.originY,
-                    width: frame.width,
-                    height: frame.height
-                )
+                placeVideoSurface(subviews.first, in: bounds.size, fit: videoFit)
             }
         }
     #else
@@ -203,14 +197,60 @@ private struct EmbeddedVideoSurface: VideoControllerRepresentable {
             /// Sizes the video surface to the frame the picture fit computes for the current bounds.
             override func layoutSubviews() {
                 super.layoutSubviews()
-                let frame = videoFit.frame(width: bounds.width, height: bounds.height)
-                subviews.first?.frame = CGRect(
-                    x: frame.originX,
-                    y: frame.originY,
-                    width: frame.width,
-                    height: frame.height
-                )
+                placeVideoSurface(subviews.first, in: bounds.size, fit: videoFit)
             }
         }
     #endif
+}
+
+/// Places a stream's video surface in a host of the given size.
+///
+/// With ``VideoFitMode/spatialFill`` the surface spans the whole host and fills the bars around the picture
+/// itself. Where the surface cannot do that, because it is not the native renderer's or because its fill
+/// did not build on this device, the picture is fitted with plain bars instead.
+///
+/// - Parameters:
+///   - surface: The video surface, if the host has one.
+///   - size: The host's size.
+///   - fit: How the picture fits.
+@MainActor
+private func placeVideoSurface(_ surface: PlatformView?, in size: CGSize, fit: VideoFit) {
+    guard let surface else {
+        return
+    }
+    var fit = fit
+    let fills = fit.mode == .spatialFill && surface.chiakiOffersSpatialFill
+    if fit.mode == .spatialFill, !fills {
+        fit.mode = .fit
+    }
+    surface.chiakiSetSpatialFill(fills)
+    let frame = fit.frame(width: size.width, height: size.height)
+    surface.frame = CGRect(
+        x: frame.originX,
+        y: frame.originY,
+        width: frame.width,
+        height: frame.height
+    )
+}
+
+/// The native video surface's bar fill, reached by name because the surface's class is not visible to this
+/// module; anything that does not answer to the names has no fill.
+private extension NSObject {
+    /// Whether this is a video surface whose bar fill built on this device.
+    var chiakiOffersSpatialFill: Bool {
+        guard responds(to: NSSelectorFromString("spatialFillAvailable")) else {
+            return false
+        }
+        return (value(forKey: "spatialFillAvailable") as? Bool) ?? false
+    }
+
+    /// Turns the bar fill on or off, where this surface has one.
+    ///
+    /// - Parameter enabled: Whether the bars around the picture are filled.
+    func chiakiSetSpatialFill(_ enabled: Bool) {
+        guard responds(to: NSSelectorFromString("setSpatialFill:")) else {
+            return
+        }
+        setValue(enabled, forKey: "spatialFill")
+    }
 }

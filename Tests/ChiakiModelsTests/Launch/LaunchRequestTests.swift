@@ -123,3 +123,12 @@ import Testing
     #expect(LaunchDisplay.fullscreen(.zoom).videoFit == VideoFit(mode: .zoom))
     #expect(LaunchDisplay.fullscreen(.stretch).videoFit == VideoFit(mode: .stretch))
 }
+
+@Test func launchRequestsAcceptSpatialFill() throws {
+    let expected = LaunchRequest.stream(LaunchStream(console: .name("Den"), display: .fullscreen(.spatialFill)))
+    #expect(try LaunchRequestParser.parse(arguments: ["--stream=Den", "--spatial-fill"]) == expected)
+    let url = try #require(URL(string: "chiaki-ng://stream/Den?mode=spatial-fill"))
+    #expect(try LaunchRequestParser.parse(url: url) == expected)
+    let camel = try #require(URL(string: "chiaki-ng://stream/Den?mode=spatialFill"))
+    #expect(try LaunchRequestParser.parse(url: camel) == expected)
+}

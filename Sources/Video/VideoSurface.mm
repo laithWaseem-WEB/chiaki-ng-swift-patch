@@ -64,6 +64,151 @@ constexpr std::size_t lightBufferCount = 3;
 using MetalTexture = Owned<CVMetalTextureRef>;
 using TextureCache = Owned<CVMetalTextureCacheRef>;
 
+/// What the Spatial fill pass reads, laid out as its shader declares it: all floats, so the two
+/// agree whatever the alignment rules.
+struct SpatialFillParams {
+  float outputWidth;
+  float outputHeight;
+  float pictureX;
+  float pictureY;
+  float pictureWidth;
+  float pictureHeight;
+  float frame;
+  float topLevel;
+};
+static_assert(sizeof(SpatialFillParams) == 8 * sizeof(float));
+
+/// Where the picture goes in a drawable under Spatial fill, in pixels.
+struct PictureRect {
+  NSUInteger x;
+  NSUInteger y;
+  NSUInteger width;
+  NSUInteger height;
+};
+
+/// The largest rectangle of the stream's shape that fits in the drawable, centred on whole pixels.
+/// None of the sizes may be 0.
+inline PictureRect fitPicture(NSUInteger drawableWidth, NSUInteger drawableHeight,
+                              NSUInteger sourceWidth, NSUInteger sourceHeight) {
+  const double aspect = static_cast<double>(sourceWidth) / static_cast<double>(sourceHeight);
+  NSUInteger width = drawableWidth;
+  NSUInteger height = static_cast<NSUInteger>(std::llround(static_cast<double>(width) / aspect));
+  if (height > drawableHeight) {
+    height = drawableHeight;
+    width = static_cast<NSUInteger>(std::llround(static_cast<double>(height) * aspect));
+  }
+  width = std::clamp<NSUInteger>(width, 1, drawableWidth);
+  height = std::clamp<NSUInteger>(height, 1, drawableHeight);
+  return {(drawableWidth - width) / 2, (drawableHeight - height) / 2, width, height};
+}
+
+/// The passes of Spatial fill, which fill the bars around the picture. They are built apart from
+/// the colour passes, so that if they do not build the picture still shows, only without the fill.
+constexpr const char *spatialFillShader = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+// Fills the bars around a picture with a soft, dimmed continuation of the picture's edges, so the bars read as
+// more of the scene seen out of focus. The picture itself is copied through unchanged. A pixel outside it looks
+// at the strip of picture just inside the nearest edge, through a blur that grows with its distance from that edge.
+
+struct FillParams {
+  float outputWidth;
+  float outputHeight;
+  float pictureX;
+  float pictureY;
+  float pictureWidth;
+  float pictureHeight;
+  float frame;
+  float topLevel;
+};
+
+// How far into the picture a bar looks, as a share of the bar's own width. Below 1 the strip just inside the edge
+// is stretched across the bar, which keeps the picture's own markings, a health bar or a minimap, from repeating.
+constant float kStretch = 0.25f;
+// The blur at the picture's edge, and what it gains by kBlurSpan, in levels of the half-size copy.
+constant float kBlurStart = 1.4f;
+constant float kBlurGain = 2.8f;
+// The distances, as shares of the output's height, by which the blur and the dimming reach full strength.
+constant float kBlurSpan = 0.13f;
+constant float kDimSpan = 0.16f;
+// The brightness left at the far side of a wide bar.
+constant float kDimmest = 0.62f;
+// How strongly the noise that hides banding in the blur is applied, in steps of an 8-bit display.
+constant float kDither = 0.7f;
+
+float ramp(float from, float to, float value) {
+  float t = clamp((value - from) / (to - from), 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
+float mirrored(float value, float extent) {
+  float period = 2.0f * extent;
+  float wrapped = value - period * floor(value / period);
+  return wrapped < extent ? wrapped : period - wrapped;
+}
+
+float scatter(uint2 position, float frame, float salt) {
+  float3 p = fract(float3(float(position.x) + frame * 37.0f + salt,
+                          float(position.y) + frame * 11.0f,
+                          float(position.x) + frame * 23.0f) * 0.1031f);
+  p += dot(p, float3(p.y, p.z, p.x) + 33.33f);
+  return fract((p.x + p.y) * p.z);
+}
+
+// Averages each 2x2 block of the picture into a copy half its size; the copy's other levels are made after it.
+kernel void spatial_fill_prepare(texture2d<float, access::sample> picture [[texture(0)]],
+                                 texture2d<float, access::write> reduced [[texture(1)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= reduced.get_width() || gid.y >= reduced.get_height()) {
+    return;
+  }
+  float2 size = float2(reduced.get_width(), reduced.get_height());
+  constexpr sampler edgeSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+  float2 uv = (float2(gid) + 0.5f) / size;
+  reduced.write(picture.sample(edgeSampler, uv, level(0.0f)), gid);
+}
+
+kernel void spatial_fill(texture2d<float, access::read> picture [[texture(0)]],
+                         texture2d<float, access::sample> reduced [[texture(1)]],
+                         texture2d<float, access::write> output [[texture(2)]],
+                         constant FillParams &params [[buffer(0)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= output.get_width() || gid.y >= output.get_height()) {
+    return;
+  }
+  float2 origin = float2(params.pictureX, params.pictureY);
+  float2 size = float2(params.pictureWidth, params.pictureHeight);
+  float2 at = float2(gid) + 0.5f - origin;
+  if (at.x >= 0.0f && at.y >= 0.0f && at.x < size.x && at.y < size.y) {
+    output.write(picture.read(uint2(at)), gid);
+    return;
+  }
+  float beyondX = max(max(-at.x, at.x - size.x), 0.0f);
+  float beyondY = max(max(-at.y, at.y - size.y), 0.0f);
+  float away = sqrt(beyondX * beyondX + beyondY * beyondY);
+  float lookX = at.x < 0.0f ? kStretch * beyondX : (at.x >= size.x ? size.x - kStretch * beyondX : at.x);
+  float lookY = at.y < 0.0f ? kStretch * beyondY : (at.y >= size.y ? size.y - kStretch * beyondY : at.y);
+  float2 uv = float2(mirrored(lookX, size.x), mirrored(lookY, size.y)) / size;
+  float reach = away / params.outputHeight;
+  float lod = min(kBlurStart + kBlurGain * ramp(0.0f, kBlurSpan, reach), params.topLevel);
+  float2 texel = exp2(lod) / float2(reduced.get_width(), reduced.get_height());
+  constexpr sampler edgeSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+  float3 colour = reduced.sample(edgeSampler, uv, level(lod)).rgb * 0.4f;
+  colour += reduced.sample(edgeSampler, uv + texel * float2(-0.75f, -0.75f), level(lod)).rgb * 0.15f;
+  colour += reduced.sample(edgeSampler, uv + texel * float2(0.75f, -0.75f), level(lod)).rgb * 0.15f;
+  colour += reduced.sample(edgeSampler, uv + texel * float2(-0.75f, 0.75f), level(lod)).rgb * 0.15f;
+  colour += reduced.sample(edgeSampler, uv + texel * float2(0.75f, 0.75f), level(lod)).rgb * 0.15f;
+  colour *= 1.0f - (1.0f - kDimmest) * ramp(0.0f, kDimSpan, reach);
+  // A step of an 8-bit display in linear light, so a smooth blur does not band
+  float brightness = dot(colour, float3(0.2126f, 0.7152f, 0.0722f));
+  float stepSize = (1.0f / 255.0f) * 2.275f * pow(max(brightness, 0.0031308f), 0.5833f);
+  float grain = scatter(gid, params.frame, 0.0f) + scatter(gid, params.frame, 61.0f) - 1.0f;
+  colour = max(colour + grain * stepSize * kDither, float3(0.0f));
+  output.write(float4(colour, 1.0f), gid);
+}
+)MSL";
+
 }  // namespace video
 
 @interface CNDisplayLinkThread : NSObject
@@ -259,6 +404,16 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   id<MTLComputePipelineState> _fsrcnnColourPipeline;
   id<MTLComputePipelineState> _clampPipeline;
   id<MTLComputePipelineState> _lightPipeline;
+  /// Spatial fill's two passes, nil when they did not build, and the textures they work through,
+  /// on the render queue: the picture drawn at its own shape, and a half-size copy of it with all
+  /// its levels, which the bars are blurred from.
+  id<MTLComputePipelineState> _fillPreparePipeline;
+  id<MTLComputePipelineState> _fillPipeline;
+  id<MTLTexture> _fillPicture;
+  id<MTLTexture> _fillBlurred;
+  /// Whether the bars around the picture are filled, which the view being as large as the window
+  /// goes with; set only where the passes built.
+  std::atomic<bool> _spatialFill;
   MPSNNGraph *_fsrcnnGraph;
 #if CN_METALFX
   id<MTLFXSpatialScaler> _spatialScaler;
@@ -512,6 +667,25 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
         [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"light_levels"]
                                               error:&error];
   }
+  // Spatial fill is optional, so a failure here only turns it off
+  NSError *fillError = nil;
+  id<MTLLibrary> fillLibrary =
+      [device newLibraryWithSource:[NSString stringWithUTF8String:video::spatialFillShader]
+                           options:nil
+                             error:&fillError];
+  id<MTLFunction> fillPrepare = [fillLibrary newFunctionWithName:@"spatial_fill_prepare"];
+  id<MTLFunction> fill = [fillLibrary newFunctionWithName:@"spatial_fill"];
+  if (fillPrepare && fill) {
+    _fillPreparePipeline = [device newComputePipelineStateWithFunction:fillPrepare
+                                                                 error:&fillError];
+    _fillPipeline = [device newComputePipelineStateWithFunction:fill error:&fillError];
+  }
+  if (!_fillPreparePipeline || !_fillPipeline) {
+    _fillPreparePipeline = nil;
+    _fillPipeline = nil;
+    os_log_error(OS_LOG_DEFAULT, "Spatial fill is not available: %{public}@", fillError);
+  }
+  _spatialFill.store(false, std::memory_order_relaxed);
   _marker = CGPointMake(0.5, 0.5);
   _queue = [device newCommandQueue];
   if (!_pipeline || !_nativePipeline || !_fsrcnnGraph || !_fsrcnnColourPipeline ||
@@ -1229,6 +1403,99 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
 #endif
 }
 
+- (BOOL)spatialFillAvailable {
+  return _fillPreparePipeline != nil && _fillPipeline != nil;
+}
+
+- (BOOL)spatialFill {
+  return _spatialFill.load(std::memory_order_relaxed);
+}
+
+- (void)setSpatialFill:(BOOL)enabled {
+  const bool wanted = enabled && self.spatialFillAvailable;
+  if (_spatialFill.exchange(wanted, std::memory_order_relaxed) == wanted) {
+    return;
+  }
+  // The drawable's shape goes with the setting
+#if TARGET_OS_OSX
+  self.needsLayout = YES;
+#else
+  [self setNeedsLayout];
+#endif
+}
+
+/// Makes the textures Spatial fill works through for a picture of this size, unless it has them
+/// already; NO if they could not be made. On the render queue.
+- (BOOL)prepareFillTexturesWithWidth:(NSUInteger)width height:(NSUInteger)height {
+  if (_fillPicture && _fillBlurred && _fillPicture.width == width &&
+      _fillPicture.height == height) {
+    return YES;
+  }
+  const MTLTextureUsage usage =
+      MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+  MTLTextureDescriptor *picture =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                         width:width
+                                                        height:height
+                                                     mipmapped:NO];
+  picture.storageMode = MTLStorageModePrivate;
+  picture.usage = usage;
+  MTLTextureDescriptor *blurred =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                         width:std::max<NSUInteger>(1, width / 2)
+                                                        height:std::max<NSUInteger>(1, height / 2)
+                                                     mipmapped:YES];
+  blurred.storageMode = MTLStorageModePrivate;
+  blurred.usage = usage;
+  _fillPicture = [_device newTextureWithDescriptor:picture];
+  _fillBlurred = [_device newTextureWithDescriptor:blurred];
+  if (!_fillPicture || !_fillBlurred) {
+    _fillPicture = nil;
+    _fillBlurred = nil;
+    return NO;
+  }
+  return YES;
+}
+
+/// Draws the picture, which is in _fillPicture, into the drawable with the bars around it filled:
+/// first a half-size copy of the picture and the smaller levels after it, which the bars are blurred
+/// from, then the drawable itself.
+- (void)encodeSpatialFillWithPicture:(video::PictureRect)picture
+                                into:(id<MTLTexture>)output
+                               frame:(std::uint32_t)frame
+                             command:(id<MTLCommandBuffer>)command {
+  id<MTLComputeCommandEncoder> reduce = [command computeCommandEncoder];
+  [reduce setComputePipelineState:_fillPreparePipeline];
+  [reduce setTexture:_fillPicture atIndex:0];
+  [reduce setTexture:_fillBlurred atIndex:1];
+  [reduce dispatchThreads:MTLSizeMake(_fillBlurred.width, _fillBlurred.height, 1)
+      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [reduce endEncoding];
+  id<MTLBlitCommandEncoder> levels = [command blitCommandEncoder];
+  [levels generateMipmapsForTexture:_fillBlurred];
+  [levels endEncoding];
+  const video::SpatialFillParams params{
+      .outputWidth = static_cast<float>(output.width),
+      .outputHeight = static_cast<float>(output.height),
+      .pictureX = static_cast<float>(picture.x),
+      .pictureY = static_cast<float>(picture.y),
+      .pictureWidth = static_cast<float>(picture.width),
+      .pictureHeight = static_cast<float>(picture.height),
+      // Kept small, so the noise's arithmetic stays exact
+      .frame = static_cast<float>(frame % 1024),
+      .topLevel = static_cast<float>(_fillBlurred.mipmapLevelCount - 1),
+  };
+  id<MTLComputeCommandEncoder> fill = [command computeCommandEncoder];
+  [fill setComputePipelineState:_fillPipeline];
+  [fill setTexture:_fillPicture atIndex:0];
+  [fill setTexture:_fillBlurred atIndex:1];
+  [fill setTexture:output atIndex:2];
+  [fill setBytes:&params length:sizeof params atIndex:0];
+  [fill dispatchThreads:MTLSizeMake(output.width, output.height, 1)
+      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [fill endEncoding];
+}
+
 #if TARGET_OS_OSX
 - (void)layout {
   [super layout];
@@ -1240,7 +1507,13 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   CGFloat scale = self.window.screen.nativeScale ?: self.contentScaleFactor;
 #endif
   _metal.contentsScale = scale;
-  if (self.targetOutputHeight > 0) {
+  if (self.targetOutputHeight > 0 && self.spatialFill) {
+    // The whole window, as the bars are drawn too, at the height asked for
+    const CGFloat shape = std::max<CGFloat>(1, self.bounds.size.width) /
+                          std::max<CGFloat>(1, self.bounds.size.height);
+    _metal.drawableSize = CGSizeMake(std::max<CGFloat>(1, std::round(self.targetOutputHeight * shape)),
+                                     self.targetOutputHeight);
+  } else if (self.targetOutputHeight > 0) {
     _metal.drawableSize = CGSizeMake(self.targetOutputHeight * 16 / 9, self.targetOutputHeight);
   } else {
     _metal.drawableSize = CGSizeMake(std::max<CGFloat>(1, self.bounds.size.width * scale),
@@ -1617,8 +1890,25 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
   };
   NSUInteger sourceWidth = CVPixelBufferGetWidthOfPlane(surface, 0);
   NSUInteger sourceHeight = CVPixelBufferGetHeightOfPlane(surface, 0);
-  NSUInteger outputWidth = drawable.texture.width;
-  NSUInteger outputHeight = drawable.texture.height;
+  const NSUInteger drawableWidth = drawable.texture.width;
+  const NSUInteger drawableHeight = drawable.texture.height;
+  NSUInteger outputWidth = drawableWidth;
+  NSUInteger outputHeight = drawableHeight;
+  // Under Spatial fill the picture is drawn at the stream's shape on a texture of its own, and the
+  // bars around it are filled from it afterwards. Bars under two pixels wide are left to the
+  // stretch of the picture.
+  BOOL fillBars = NO;
+  video::PictureRect picture{0, 0, drawableWidth, drawableHeight};
+  if (_spatialFill.load(std::memory_order_relaxed) && sourceWidth > 0 && sourceHeight > 0 &&
+      drawableWidth > 0 && drawableHeight > 0) {
+    picture = video::fitPicture(drawableWidth, drawableHeight, sourceWidth, sourceHeight);
+    fillBars = (picture.width + 4 <= drawableWidth || picture.height + 4 <= drawableHeight) &&
+               [self prepareFillTexturesWithWidth:picture.width height:picture.height];
+    if (fillBars) {
+      outputWidth = picture.width;
+      outputHeight = picture.height;
+    }
+  }
   BOOL fsrcnnAllowed = NO;
   {
     const std::lock_guard lock(_lock);
@@ -1648,7 +1938,7 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
                                              outputHeight:outputHeight
                                                       hdr:pq];
   }
-  id<MTLTexture> finalOutput = drawable.texture;
+  id<MTLTexture> finalOutput = fillBars ? _fillPicture : drawable.texture;
   id<MTLTexture> conversionOutput = useSpatial ? _spatialInput : finalOutput;
   id<MTLCommandBuffer> command = [_queue commandBuffer];
   if (useFSRCNN) {
@@ -1706,7 +1996,14 @@ using TextureCache = Owned<CVMetalTextureCacheRef>;
     }
   }
 #endif
-  [self encodeStatisticsInto:finalOutput command:command];
+  if (fillBars) {
+    [self encodeSpatialFillWithPicture:picture
+                                  into:drawable.texture
+                                 frame:frame
+                               command:command];
+  }
+  // Over the whole window, bars included
+  [self encodeStatisticsInto:drawable.texture command:command];
   _lastDrawn.store(CACurrentMediaTime(), std::memory_order_relaxed);
 #if TARGET_OS_SIMULATOR
   [command addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {

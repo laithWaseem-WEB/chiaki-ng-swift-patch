@@ -29,6 +29,13 @@ typedef struct {
 @property(nonatomic, copy, nullable) void (^firstFramePresentedHandler)(void);
 @property(nonatomic) CNVideoUpscaler videoUpscaler;
 @property(nonatomic) NSInteger targetOutputHeight;
+/// Whether the bars around a picture that does not fill the view are filled with a soft, dimmed
+/// continuation of the picture's edges, so they read as more of the scene. The view is then meant
+/// to span the whole window, and the picture is drawn at the stream's shape in the middle of it.
+/// Stays NO where spatialFillAvailable is.
+@property(nonatomic) BOOL spatialFill;
+/// Whether the passes that fill the bars built on this device.
+@property(nonatomic, readonly) BOOL spatialFillAvailable;
 @property(nonatomic) NSInteger presentationFrameRate;
 /// While paced, how many refresh ticks each frame is shown for: the display link ticks this many
 /// times faster than presentationFrameRate, so frames keep their spacing and one that comes late

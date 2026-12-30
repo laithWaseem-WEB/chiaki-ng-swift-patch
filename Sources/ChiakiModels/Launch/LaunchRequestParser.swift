@@ -110,6 +110,8 @@ public enum LaunchRequestParser {
             options.displays.append(.zoom)
         case "--stretch":
             options.displays.append(.stretch)
+        case "--spatial-fill":
+            options.displays.append(.spatialFill)
         case "--remote":
             options.remote = true
         case "--exit-app-on-stream-exit":
@@ -146,6 +148,8 @@ public enum LaunchRequestParser {
             "--zoom"
         case .stretch:
             "--stretch"
+        case .spatialFill:
+            "--spatial-fill"
         }
     }
 
@@ -195,6 +199,8 @@ public enum LaunchRequestParser {
             .fullscreen(.zoom)
         case "stretch":
             .fullscreen(.stretch)
+        case "spatial-fill", "spatialfill":
+            .fullscreen(.spatialFill)
         default:
             throw .unknownMode(value)
         }

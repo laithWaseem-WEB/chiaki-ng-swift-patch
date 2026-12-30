@@ -3106,13 +3106,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose only one of --fullscreen, --zoom or --stretch."
+            "value" : "Choose only one of --fullscreen, --zoom, --stretch or --spatial-fill."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请仅选择 --fullscreen、--zoom 或 --stretch 中的一项。"
+            "value" : "请仅选择 --fullscreen、--zoom、--stretch 或 --spatial-fill 中的一项。"
           }
         }
       }
@@ -6194,6 +6194,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "适应"
+          }
+        }
+      }
+    },
+    "settings.picture.videoFitSpatialFill" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spatial fill"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "空间填充"
           }
         }
       }

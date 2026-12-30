@@ -1,0 +1,88 @@
+name: Build unsigned iOS IPA
+
+# Builds an .ipa that is not signed, to sideload with AltStore, SideStore or Sideloadly, which sign it with your
+# own Apple ID. It runs when main is pushed and from the Actions tab (Run workflow); the .ipa is attached to the
+# run as an artifact named chiaki-ng-unsigned-ipa.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    steps:
+      - name: Check out the code and the native core
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Select the newest released Xcode 27
+        run: |
+          set -eu
+          selected="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -vi beta | sort -V | tail -n 1 || true)"
+          if [ -n "$selected" ]; then
+            sudo xcode-select -s "$selected/Contents/Developer"
+          fi
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          swift --version
+
+      - name: Install the build tools that are missing
+        run: |
+          set -eu
+          for tool in cmake ninja pkg-config; do
+            command -v "$tool" >/dev/null 2>&1 || brew install "$tool"
+          done
+
+      - name: Note the runner image
+        id: image
+        run: echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the native dependencies
+        id: native-deps
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            .build/dependencies
+            .build/downloads
+          key: native-deps-${{ runner.arch }}-${{ steps.image.outputs.version }}-${{ hashFiles('Tools/Dependencies/**', 'lib/patches/**') }}
+
+      - name: Fetch the prebuilt native dependencies
+        if: steps.native-deps.outputs.cache-hit != 'true'
+        run: |
+          if ! make deps-github DEPS_PLATFORM=ios; then
+            echo "::warning::No matching prebuilt dependencies were found, so they are built from source, which takes much longer"
+            rm -rf .build/dependencies
+          fi
+
+      - name: Build the native dependencies and core
+        run: make core-ios IOS_PLATFORM=ios
+
+      - name: Save the native dependencies
+        if: steps.native-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .build/dependencies
+            .build/downloads
+          key: ${{ steps.native-deps.outputs.cache-primary-key }}
+
+      - name: Build the unsigned .ipa
+        run: make ios-unsigned-ipa
+
+      - name: Attach the .ipa to the run
+        uses: actions/upload-artifact@v6
+        with:
+          name: chiaki-ng-unsigned-ipa
+          path: .build/ios/chiaki-ng-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30

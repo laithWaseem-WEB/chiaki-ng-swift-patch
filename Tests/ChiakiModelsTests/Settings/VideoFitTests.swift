@@ -29,3 +29,10 @@ import Testing
     let legacy = try JSONDecoder().decode(PictureSettings.self, from: Data(#"{"height":720}"#.utf8))
     #expect(legacy.videoFit == VideoFit())
 }
+
+@Test func spatialFillCoversTheWholeWindowAndComesAfterTheOlderModes() {
+    #expect(VideoFit(mode: .spatialFill).frame(width: 1600, height: 1200)
+        == VideoFrame(originX: 0, originY: 0, width: 1600, height: 1200))
+    #expect(Array(VideoFitMode.allCases.prefix(3)) == [.fit, .zoom, .stretch])
+    #expect(VideoFitMode.allCases.last == .spatialFill)
+}
