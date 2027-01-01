@@ -76,8 +76,35 @@ jobs:
             .build/downloads
           key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
+      # The Swift package tells the C++ store adapters to look for the header Swift writes for ChiakiPersistence in
+      # .build/out/Intermediates.noindex/GeneratedModuleMaps, where a plain Mac build leaves it. The iOS build keeps
+      # its own files under .build/ios, so on a clean checkout the header is not found there. Building that one
+      # target for the Mac first puts the header in the place the package looks.
+      - name: Generate the Swift header the C++ store adapters include
+        run: |
+          set -u
+          header=ChiakiPersistence-Swift.h
+          dest=.build/out/Intermediates.noindex/GeneratedModuleMaps
+          swift build --configuration debug --target ChiakiPersistence || echo "::warning::The Mac build of ChiakiPersistence failed"
+          if [ ! -f "$dest/$header" ]; then
+            # Building the adapters themselves writes the header first, even when that build then stops
+            swift build --configuration debug --target ChiakiStoreAdapters || true
+          fi
+          if [ ! -f "$dest/$header" ]; then
+            found="$(find .build -name "$header" 2>/dev/null | head -n 1)"
+            echo "Header found at: ${found:-nowhere}"
+            [ -n "$found" ] || exit 1
+            mkdir -p "$dest"
+            cp "$found" "$dest/"
+          fi
+          ls -l "$dest/$header"
+
       - name: Build the unsigned .ipa
         run: make ios-unsigned-ipa
+
+      - name: Show where the generated Swift headers are
+        if: failure()
+        run: find .build -name '*-Swift.h' -not -path '.build/dependencies/*' | head -n 40
 
       - name: Attach the .ipa to the run
         uses: actions/upload-artifact@v6
